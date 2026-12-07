@@ -1,0 +1,6 @@
+Case=SFS Compiler=initializer-release Exit=0 Took=5.7448621 s
+gamemodes\sfs-gm_master.pwn(81361) : warning 240: AMX debug information exceeds format limits; symbolic information omitted
+
+Name                          Length
+----                          ------
+SFS-initializer-release.amx 57646248

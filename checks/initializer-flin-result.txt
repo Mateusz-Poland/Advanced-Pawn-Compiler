@@ -1,0 +1,2 @@
+Comparing files WORK\COMPAT\SFS-INITIALIZER-RELEASE-FLIN\Flin-APC.amx and WORK\COMPAT\BENCH-FINAL\FLIN-APC.AMX
+FC: no differences encountered

@@ -33,3 +33,13 @@ bin\pawncc.exe -p -i"benchmarks\samp-large-project\include" realistic_gm.pwn -d2
 The generated workload is synthetic. It is useful for stress testing but does not represent every aspect of a real modular gamemode or include-heavy project.
 
 For meaningful performance comparisons, use the same machine, compiler flags, source files, include paths and output settings; run multiple repetitions and compare medians. Do not compare one cold run against one warm run.
+
+## Comparing APC builds for SA-MP
+
+In PowerShell 7, run the benchmark from the project directory with a baseline compiler:
+
+```powershell
+./benchmarks/compare-apc.ps1 -Baseline 'C:\path\to\APC-3.11.2\bin\pawncc.exe' -OutputDirectory ./build/benchmark
+```
+
+The script runs a warm-up pair and then five alternating pairs using `-O1 -d1 -C+`. It checks that both builds emit AMX 8/8 with an identical SHA-256 and saves the measured runs to CSV. Set `-Raw` to compare uncompressed output or use `-Source` and `-Include` to select another workload.

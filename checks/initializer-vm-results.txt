@@ -1,0 +1,8 @@
+plain: -O1 -d0 -C- -Z-
+VM exit status=0, result=42, expected=42
+optimized: -O2 -d0 -C+ -Z+
+VM exit status=0, result=42, expected=42
+optimized-strict: -O2 -d0 -C+ -Z-
+VM exit status=0, result=42, expected=42
+fast: -fast -d0 -Z-
+VM exit status=0, result=42, expected=42

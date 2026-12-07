@@ -905,6 +905,8 @@ static int hier14(value *lval1)
   /* operand on left side of assignment must be lvalue */
   if (!lvalue)
     return error(22);                   /* must be lvalue */
+  if (lval1->sym!=NULL && (lval1->sym->usage & uINITIALIZING)!=0)
+    return error(96,lval1->sym->name);
   /* may not change "constant" parameters */
   assert(lval1->sym!=NULL);
   if ((lval1->sym->usage & uCONST)!=0)
@@ -1067,6 +1069,7 @@ static int hier14(value *lval1)
 
 static int hier13(value *lval)
 {
+  short saved_allowtags;
   int lvalue=plnge1(hier12,lval);
   if (matchtoken('?')) {
     int locheap=decl_heap;      /* save current heap delta */
@@ -1093,7 +1096,7 @@ static int hier13(value *lval)
       assert(result);           /* pop off equally many items than were pushed */
     } /* if */
     jmp_eq0(flab1);             /* go to second expression if primary register==0 */
-    PUSHSTK_I(sc_allowtags);
+    saved_allowtags=sc_allowtags;
     sc_allowtags=FALSE;         /* do not allow tagnames here (colon is a special token) */
     if (sc_status==statWRITE) {
       modheap(heap1*sizeof(cell));
@@ -1103,7 +1106,7 @@ static int hier13(value *lval)
       rvalue(lval);
     if (lval->ident==iCONSTEXPR)        /* load constant here */
       ldconst(lval->constval,sPRI);
-    sc_allowtags=(short)POPSTK_I();     /* restore */
+    sc_allowtags=saved_allowtags;
     heap1=decl_heap-locheap;    /* save heap space used in "true" branch */
     assert(heap1>=0);
     decl_heap=locheap;          /* restore heap delta */
@@ -1895,8 +1898,7 @@ static int primary(value *lval)
   symbol *sym;
 
   if (matchtoken('(')){         /* sub-expression - (expression,...) */
-    PUSHSTK_I(sc_intest);
-    PUSHSTK_I(sc_allowtags);
+    short saved_intest=sc_intest,saved_allowtags=sc_allowtags;
 
     sc_intest=FALSE;            /* no longer in "test" expression */
     sc_allowtags=TRUE;          /* allow tagnames to be used in parenthesized expressions */
@@ -1907,8 +1909,8 @@ static int primary(value *lval)
     needtoken(')');
     lexclr(FALSE);              /* clear lex() push-back, it should have been
                                  * cleared already by needtoken() */
-    sc_allowtags=(short)POPSTK_I();
-    sc_intest=(short)POPSTK_I();
+    sc_allowtags=saved_allowtags;
+    sc_intest=saved_intest;
     return lvalue;
   } /* if */
 
@@ -2238,7 +2240,7 @@ static int nesting=0;
               nest_stkusage++;
             } /* if */
           } else if (lval.ident==iCONSTEXPR || lval.ident==iEXPRESSION
-                     || lval.ident==iARRAYCHAR)
+                     || (lval.ident==iARRAYCELL && !lvalue) || lval.ident==iARRAYCHAR)
           {
             /* fetch value if needed */
             if (lval.ident==iARRAYCHAR)

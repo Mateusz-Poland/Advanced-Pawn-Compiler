@@ -1,5 +1,19 @@
 # Changelog
 
+## 3.11.4
+
+- Support passing a local variable by reference during its initializer while rejecting reads and assignments before initialization.
+- Fix include directives inside expressions used by regression fixtures.
+- Extend regression coverage for initializers and include handling.
+
+## 3.11.3
+
+- Added `const static` at file scope and `load.u.pri` / `load.u.alt` in inline assembly expressions.
+- Fixed passing computed array-cell values, such as `++items[i]`, to variadic functions.
+- Report explicit zero array sizes in strict mode. Compatibility mode retains the previous inference behavior.
+- Reduced the work and allocations needed to match and replace peephole patterns.
+- Added a benchmark that checks byte-for-byte AMX equivalence while measuring full SA-MP compilations.
+
 ## 3.11.0 — assembler and include performance
 
 - Index assembly instructions in memory with a bounded four-byte record.

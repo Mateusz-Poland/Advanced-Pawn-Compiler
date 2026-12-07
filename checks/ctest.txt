@@ -1,0 +1,17 @@
+1/7 Test #1: gh_217 ................................   Passed    0.05 sec
+    Start 2: reset_errline_gh_230
+2/7 Test #2: reset_errline_gh_230 ..................   Passed    0.02 sec
+    Start 3: unused_symbol_line_gh_252
+3/7 Test #3: unused_symbol_line_gh_252 .............   Passed    0.02 sec
+    Start 4: gh_283
+4/7 Test #4: gh_283 ................................   Passed    0.02 sec
+    Start 5: too_many_args_crash_gh_298
+5/7 Test #5: too_many_args_crash_gh_298 ............   Passed    0.02 sec
+    Start 6: meaningless_class_specifiers_gh_172
+6/7 Test #6: meaningless_class_specifiers_gh_172 ...   Passed    0.02 sec
+    Start 7: md_array_crash_gh_220
+7/7 Test #7: md_array_crash_gh_220 .................   Passed    0.25 sec
+
+100% tests passed, 0 tests failed out of 7
+
+Total Test time (real) =   0.40 sec

@@ -1,6 +1,14 @@
 # Validation status
 
-This release is APC 3.11.0. The package contains x86 Windows binaries built from the accompanying sources.
+## APC 3.11.4
+
+- Built the Windows x86 compiler, shared library and disassembler with MSVC.
+- All seven CTest cases and the extended Windows PowerShell suite passed against the release build.
+- Checked the compiler banner and used the disassembler on a compiled AMX file.
+
+## APC 3.11.0
+
+The package contained x86 Windows binaries built from the accompanying sources.
 
 - Clean MSVC x86 build via build.bat. The compiler driver, DLL and disassembler were exercised.
 - CMake Release build with MSVC and Ninja. All seven CTest cases passed.

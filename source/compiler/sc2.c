@@ -28,6 +28,12 @@
 #include <ctype.h>
 #include <math.h>
 #include <sys/stat.h>
+#if defined _WIN32
+  #include <io.h>
+  #include <windows.h>
+#elif defined __unix__ || defined __APPLE__
+  #include <unistd.h>
+#endif
 #include "lstring.h"
 #include "sc.h"
 #if defined LINUX || defined __FreeBSD__ || defined __OpenBSD__
@@ -68,85 +74,49 @@ static unsigned char term_expr[] = "";
 static int listline=-1; /* "current line" for the list file */
 
 
-/*  pushstk & popstk
- *
- *  Uses a LIFO stack to store information. The stack is used by doinclude(),
- *  doswitch() (to hold the state of "swactive") and some other routines.
- *
- *  Porting note: I made the bold assumption that an integer will not be
- *  larger than a pointer (it may be smaller). That is, the stack element
- *  is typedef'ed as a pointer type, but I also store integers on it. See
- *  SC.H for "stkitem"
- *
- *  Global references: stack,stkidx,stktop (private to pushstk(), popstk()
- *                     and clearstk())
- */
-static stkitem *stack=NULL;
-static int stkidx=0,stktop=0;
+/* Each include owns the input state it suspended. The source-file stack
+ * is also unwound if a fatal error aborts compilation inside an include. */
+typedef struct include_frame {
+  struct include_frame *previous;
+  FILE *file;
+  char *name;
+  constvalue *library;
+  int line;
+  short file_number,utf8,comment,if_base;
+} include_frame;
 
-SC_FUNC void pushstk(stkitem val)
+static include_frame *include_stack;
+static short include_if_base;
+
+SC_FUNC void clear_include_stack(void)
 {
-  assert(stkidx<=stktop);
-  if (stkidx==stktop) {
-    stkitem *newstack;
-    int newsize= (stktop==0) ? 16 : 2*stktop;
-    /* try to resize the stack */
-    assert(newsize>stktop);
-    newstack=(stkitem*)malloc(newsize*sizeof(stkitem));
-    if (newstack==NULL)
-      error(102,"parser stack");  /* stack overflow (recursive include?) */
-    /* swap the stacks */
-    if (stkidx>0)
-      memcpy(newstack,stack,stkidx*sizeof(stkitem));
-    if (stack!=NULL)
-      free(stack);
-    stack=newstack;
-    stktop=newsize;
-  } /* if */
-  assert(stkidx<stktop);
-  stack[stkidx]=val;
-  stkidx+=1;
+  while (include_stack!=NULL) {
+    include_frame *frame=include_stack;
+    include_stack=frame->previous;
+    if (frame->file!=inpf_org)
+      pc_closesrc(frame->file);
+    free(frame->name);
+    free(frame);
+  }
 }
 
-SC_FUNC stkitem popstk(void)
-{
-  if (stkidx==0) {
-    stkitem s;
-    s.i=-1;             /* stack is empty */
-    return s;
-  } /* if */
-  stkidx--;
-  assert(stack!=NULL);
-  return stack[stkidx];
-}
-
-SC_FUNC void clearstk(void)
-{
-  assert(stack!=NULL || stktop==0);
-  if (stack!=NULL) {
-    free(stack);
-    stack=NULL;
-    stktop=0;
-  } /* if */
-  assert(stktop==0);
-}
-
-/* Qualified compatibility includes need a private key with the full path.
- * The legacy _inc_ symbol remains available for short, unqualified names. */
+/* In compatibility mode, the opened file is the guard key. The public
+ * _inc_ constant still lets legacy libraries explicitly reinclude a file. */
 typedef struct include_guard {
   struct include_guard *next;
-  char path[1];
+  char marker[sNAMEMAX+1];
+  char key[1];
 } include_guard;
 
-static hashtable_t qualified_includes;
-static int qualified_includes_initialized;
+static hashtable_t included_files;
+static int included_files_initialized;
 static uint32_t murmurhash2_aligned(const void *key,int len,uint32_t seed);
 
 SC_FUNC void clear_include_guards(void)
 {
-  if (qualified_includes_initialized) {
-    include_guard **items=(include_guard**)hashtable_items(&qualified_includes);
-    int i,count=hashtable_count(&qualified_includes);
+  if (included_files_initialized) {
+    include_guard **items=(include_guard**)hashtable_items(&included_files);
+    int i,count=hashtable_count(&included_files);
     for (i=0; i<count; i++) {
       include_guard *entry=items[i];
       while (entry!=NULL) {
@@ -155,59 +125,84 @@ SC_FUNC void clear_include_guards(void)
         entry=next;
       }
     }
-    hashtable_term(&qualified_includes);
-    qualified_includes_initialized=FALSE;
+    hashtable_term(&included_files);
+    included_files_initialized=FALSE;
   }
 }
 
-static int remember_include(const char *path)
+static int remember_include(const char *identity,const char *marker)
 {
   include_guard **bucket,*entry;
-  size_t length=strlen(path);
-  HASHTABLE_U64 key=(HASHTABLE_U64)murmurhash2_aligned(path,(int)length,0);
+  size_t length=strlen(identity);
+  HASHTABLE_U64 key=(HASHTABLE_U64)murmurhash2_aligned(identity,(int)length,0);
+  int first_read=TRUE;
 
-  if (!qualified_includes_initialized) {
-    hashtable_init(&qualified_includes,sizeof(include_guard*),64,NULL);
-    qualified_includes_initialized=TRUE;
+  if (!included_files_initialized) {
+    hashtable_init(&included_files,sizeof(include_guard*),64,NULL);
+    included_files_initialized=TRUE;
   }
-  bucket=(include_guard**)hashtable_find(&qualified_includes,key);
-  for (entry=bucket!=NULL ? *bucket : NULL; entry!=NULL; entry=entry->next)
-    if (strcmp(entry->path,path)==0)
-      return FALSE;
-  entry=(include_guard*)malloc(sizeof(*entry)+length);
-  if (entry==NULL)
-    return -1;
-  memcpy(entry->path,path,length+1);
-  entry->next=bucket!=NULL ? *bucket : NULL;
-  if (bucket!=NULL) {
-    *bucket=entry;
-  } else if (!hashtable_insert(&qualified_includes,key,&entry)) {
-    free(entry);
-    return -1;
+  bucket=(include_guard**)hashtable_find(&included_files,key);
+  for (entry=bucket!=NULL ? *bucket : NULL; entry!=NULL; entry=entry->next) {
+    if (strcmp(entry->key,identity)==0) {
+      first_read=entry->marker[0]!='\0'
+                 && find_symbol(&glbtab,entry->marker,fcurrent,-1,NULL)==NULL;
+      break;
+    }
   }
-  return TRUE;
+  if (entry==NULL) {
+    entry=(include_guard*)malloc(sizeof(*entry)+length);
+    if (entry==NULL)
+      return -1;
+    memcpy(entry->key,identity,length+1);
+    entry->marker[0]='\0';
+    entry->next=bucket!=NULL ? *bucket : NULL;
+    if (bucket!=NULL) {
+      *bucket=entry;
+    } else if (!hashtable_insert(&included_files,key,&entry)) {
+      free(entry);
+      return -1;
+    }
+  }
+  if (first_read)
+    entry->marker[0]='\0';
+  if (marker!=NULL && entry->marker[0]=='\0')
+    strcpy(entry->marker,marker);
+  return first_read;
 }
 
-static int remember_resolved_include(const char *path)
+static int remember_resolved_include(FILE *file,const char *path,const char *marker)
 {
   #if defined _WIN32
-    char absolute[_MAX_PATH+6];
-    if (_fullpath(absolute,path,sizeof absolute)!=NULL) {
-      char *p;
-      for (p=absolute; *p!='\0'; p++)
-        if (*p=='/')
-          *p='\\';
-      return remember_include(absolute);
+    BY_HANDLE_FILE_INFORMATION info;
+    char identity[32];
+    if (GetFileInformationByHandle((HANDLE)_get_osfhandle(_fileno(file)),&info)
+        && (info.nFileIndexHigh!=0 || info.nFileIndexLow!=0)) {
+      sprintf(identity,"|%08lx%08lx%08lx",(unsigned long)info.dwVolumeSerialNumber,
+              (unsigned long)info.nFileIndexHigh,(unsigned long)info.nFileIndexLow);
+      return remember_include(identity,marker);
     }
-  #elif defined LINUX || defined __FreeBSD__ || defined __OpenBSD__
-    char *absolute=realpath(path,NULL);
-    if (absolute!=NULL) {
-      int result=remember_include(absolute);
-      free(absolute);
-      return result;
+    {
+      char absolute[_MAX_PATH+6];
+      if (_fullpath(absolute,path,sizeof absolute)!=NULL)
+        return remember_include(absolute,marker);
+    }
+  #elif defined __unix__ || defined __APPLE__
+    struct stat st;
+    if (fstat(fileno(file),&st)==0 && st.st_ino!=0) {
+      char identity[2*sizeof(uintmax_t)*CHAR_BIT+4];
+      sprintf(identity,"|%" PRIuMAX ":%" PRIuMAX,(uintmax_t)st.st_dev,(uintmax_t)st.st_ino);
+      return remember_include(identity,marker);
+    }
+    {
+      char *absolute=realpath(path,NULL);
+      if (absolute!=NULL) {
+        int result=remember_include(absolute,marker);
+        free(absolute);
+        return result;
+      }
     }
   #endif
-  return remember_include(path);
+  return remember_include(path,marker);
 }
 
 /* Reuse resolutions within one compilation, including its later passes.
@@ -234,41 +229,41 @@ SC_FUNC void clear_include_cache(void)
   }
 }
 
-static int enter_include(const char *name,int track_path,int exact,char *selected,int *cacheable)
+static int enter_include(const char *name,const char *marker,int exact,char *selected,int *cacheable)
 {
   static const char extensions[][6]={ "", ".inc", ".p", ".pawn" };
   char candidate[_MAX_PATH+sizeof extensions[0]];
-  #if DIRSEP_CHAR!='\\'
-    char normalized[sizeof candidate];
-    char *real_path=normalized;
-  #else
-    char *real_path=candidate;
-  #endif
+  include_frame *frame;
+
   size_t length=strlen(name);
   unsigned int ext;
   FILE *fp=NULL;
   char *path;
 
-  if ((!exact && length>=_MAX_PATH) || length>=sizeof candidate)
+  if (length==0 || length>=sizeof candidate)
     return FALSE;
   memcpy(candidate,name,length+1);
   #if DIRSEP_CHAR!='\\'
-    {
+    if (pc_compat) {
       size_t i;
       for (i=0; i<length; i++)
-        real_path[i]=(pc_compat && name[i]=='\\') ? DIRSEP_CHAR : name[i];
+        if (candidate[i]=='\\')
+          candidate[i]=DIRSEP_CHAR;
     }
   #endif
+
   for (ext=0; ext<(exact ? 1 : sizeof extensions/sizeof extensions[0]); ext++) {
     PC_PROFILE_BEGIN(inc_probe);
+    if (strlen(extensions[ext])>=sizeof candidate-length) {
+      PC_PROFILE_END(inc_probe,0);
+      continue;
+    }
     strcpy(candidate+length,extensions[ext]);
-    #if DIRSEP_CHAR!='\\'
-      strcpy(real_path+length,extensions[ext]);
-    #endif
+
     #if !defined _WIN32
       {
         struct stat st;
-        if (stat(real_path,&st)!=0) {
+        if (stat(candidate,&st)!=0) {
           if (cacheable!=NULL && errno!=ENOENT && errno!=ENOTDIR)
             *cacheable=FALSE;
           PC_PROFILE_END(inc_probe,0);
@@ -281,7 +276,7 @@ static int enter_include(const char *name,int track_path,int exact,char *selecte
       }
     #endif
     /* Windows fopen rejects directories, so the open also tests existence. */
-    fp=(FILE*)pc_opensrc(real_path);
+    fp=(FILE*)pc_opensrc(candidate);
     if (fp==NULL && cacheable!=NULL && errno!=ENOENT && errno!=ENOTDIR)
       *cacheable=FALSE;
     PC_PROFILE_END(inc_probe,fp!=NULL);
@@ -293,8 +288,10 @@ static int enter_include(const char *name,int track_path,int exact,char *selecte
 
   if (selected!=NULL)
     strcpy(selected,candidate);
-  if (track_path) {
-    int status=remember_resolved_include(real_path);
+  if (pc_compat) {
+    int status=remember_resolved_include(fp,candidate,marker);
+    if (status>=0 && marker!=NULL && find_symbol(&glbtab,marker,fcurrent,-1,NULL)==NULL)
+      add_constant((char*)marker,1,sGLOBAL,0);
     if (status<=0) {
       pc_closesrc(fp);
       if (status<0)
@@ -304,26 +301,30 @@ static int enter_include(const char *name,int track_path,int exact,char *selecte
   }
   length=strlen(candidate)+1;
   path=(char*)malloc(length);
-  if (path==NULL) {
+  frame=(include_frame*)malloc(sizeof(*frame));
+  if (path==NULL || frame==NULL) {
+    free(path);
+    free(frame);
     pc_closesrc(fp);
     error(103);
     return FALSE;
   }
   memcpy(path,candidate,length);
 
-  PUSHSTK_P(inpf);
-  PUSHSTK_P(inpfname);          /* pointer to current file name */
-  PUSHSTK_P(curlibrary);
-  PUSHSTK_I(iflevel);
-  assert(!SKIPPING);
-  assert(skiplevel==iflevel);   /* these two are always the same when "parsing" */
-  PUSHSTK_I(sc_is_utf8);
-  PUSHSTK_I(icomment);
-  PUSHSTK_I(fcurrent);
-  PUSHSTK_I(fline);
-  inpfname=path;            /* set name of include file */
-  if (inpfname==NULL)
-    error(103);             /* insufficient memory */
+  assert(!SKIPPING && skiplevel==iflevel);
+  frame->previous=include_stack;
+  frame->file=inpf;
+  frame->name=inpfname;
+  frame->library=curlibrary;
+  frame->line=fline;
+  frame->file_number=fcurrent;
+  frame->utf8=sc_is_utf8;
+  frame->comment=icomment;
+  frame->if_base=include_if_base;
+  include_stack=frame;
+  include_if_base=iflevel;
+  inpfname=path;
+
   inpf=fp;                  /* set input file pointer to include file */
   fnumber++;
   fline=0;                  /* set current line number to 0 */
@@ -333,36 +334,42 @@ static int enter_include(const char *name,int track_path,int exact,char *selecte
   setfiledirect(inpfname);
   setfileconst(inpfname);
   listline=-1;              /* force a #line directive when changing the file */
-  sc_is_utf8=(short)scan_utf8(inpf,real_path);
+  sc_is_utf8=(short)scan_utf8(inpf,candidate);
   return TRUE;
 }
 
 SC_FUNC int plungequalifiedfile(char *name)
 {
-  return enter_include(name,FALSE,FALSE,NULL,NULL);
+  return enter_include(name,NULL,FALSE,NULL,NULL);
 }
 
-static int find_and_enter_include(char *name,int try_currentpath,int try_includepaths,int track_path)
+static int find_and_enter_include(char *name,int try_currentpath,int try_includepaths,const char *marker)
 {
-  char dirsep=
-    #if DIRSEP_CHAR!='\\'
-      pc_compat ? '\\' : DIRSEP_CHAR;
-    #else
-      DIRSEP_CHAR;
-    #endif
   char selected[_MAX_PATH+6];
   const char *parent=inpfname;
   size_t length=strlen(name),parent_length=0,slot;
   unsigned char mode=(try_currentpath ? 1 : 0) | (try_includepaths ? 2 : 0) | (pc_compat ? 4 : 0);
   include_result *entry;
-  int result=FALSE,cacheable=TRUE;
+  int result=FALSE,cacheable=TRUE,direct_path;
   PC_PROFILE_BEGIN(inc_search);
   PC_PROFILE_BEGIN(inc_miss);
 
-  if (try_currentpath) {
-    const char *end=strrchr(parent,dirsep);
-    if (pc_compat && dirsep!='/') {
+  direct_path=name[0]==DIRSEP_CHAR;
+  #if DIRSEP_CHAR=='\\'
+    direct_path=direct_path || name[0]=='/' || (name[0]!='\0' && name[1]==':');
+  #else
+    direct_path=direct_path || (pc_compat && name[0]=='\\');
+  #endif
+
+  if (try_currentpath && !direct_path) {
+    const char *end=strrchr(parent,DIRSEP_CHAR);
+    #if DIRSEP_CHAR=='\\'
+    {
       const char *slash=strrchr(parent,'/');
+    #else
+    if (pc_compat) {
+      const char *slash=strrchr(parent,'\\');
+    #endif
       if (slash!=NULL && (end==NULL || slash>end))
         end=slash;
     }
@@ -379,7 +386,7 @@ static int find_and_enter_include(char *name,int try_currentpath,int try_include
       && (parent_length==0 || memcmp(entry->text+length,parent,parent_length)==0)) {
     PC_PROFILE_BEGIN(inc_cache);
     if (entry->found) {
-      result=enter_include(entry->text+length+parent_length,track_path,TRUE,NULL,NULL);
+      result=enter_include(entry->text+length+parent_length,marker,TRUE,NULL,NULL);
       if (result) {
         PC_PROFILE_END(inc_cache,1);
         PC_PROFILE_END(inc_search,1);
@@ -394,30 +401,34 @@ static int find_and_enter_include(char *name,int try_currentpath,int try_include
     PC_PROFILE_END(inc_cache,0);
   }
 
-  if (try_currentpath) {
-    {
-      PC_PROFILE_BEGIN(inc_cwd);
-      result=enter_include(name,track_path,FALSE,selected,&cacheable);
-      PC_PROFILE_END(inc_cwd,result);
-    }
-    if (!result && parent_length>0 && parent_length+length<_MAX_PATH) {
-      char path[_MAX_PATH];
+  /* Quoted includes prefer the directory of the file that names them. */
+  if (try_currentpath || direct_path) {
+    if (parent_length>0 && parent_length+length<sizeof selected) {
+      char path[sizeof selected];
       PC_PROFILE_BEGIN(inc_parent);
       memcpy(path,parent,parent_length);
       memcpy(path+parent_length,name,length+1);
-      result=enter_include(path,track_path,FALSE,selected,&cacheable);
+      result=enter_include(path,marker,FALSE,selected,&cacheable);
       PC_PROFILE_END(inc_parent,result);
     }
+    if (!result) {
+      PC_PROFILE_BEGIN(inc_cwd);
+      result=enter_include(name,marker,FALSE,selected,&cacheable);
+      PC_PROFILE_END(inc_cwd,result);
+    }
   }
-  if (try_includepaths && name[0]!=dirsep) {
+  if (try_includepaths && !direct_path) {
     int i;
-    char *ptr;
-    for (i=0; !result && (ptr=get_path(i))!=NULL; i++) {
-      char path[_MAX_PATH];
+    const char *directory;
+    for (i=0; !result && (directory=get_path(i))!=NULL; i++) {
+      char path[sizeof selected];
+      size_t directory_length=strlen(directory);
+      if (directory_length+length>=sizeof path)
+        continue;
       PC_PROFILE_BEGIN(inc_path);
-      strlcpy(path,ptr,sizeof path);
-      strlcat(path,name,sizeof path);
-      result=enter_include(path,track_path,FALSE,selected,&cacheable);
+      memcpy(path,directory,directory_length);
+      memcpy(path+directory_length,name,length+1);
+      result=enter_include(path,marker,FALSE,selected,&cacheable);
       PC_PROFILE_END(inc_path,result);
     }
   }
@@ -449,7 +460,7 @@ static int find_and_enter_include(char *name,int try_currentpath,int try_include
 
 SC_FUNC int plungefile(char *name,int try_currentpath,int try_includepaths)
 {
-  return find_and_enter_include(name,try_currentpath,try_includepaths,FALSE);
+  return find_and_enter_include(name,try_currentpath,try_includepaths,NULL);
 }
 
 static void check_empty(const unsigned char *lptr)
@@ -474,11 +485,11 @@ static void check_empty(const unsigned char *lptr)
  */
 static void doinclude(int silent)
 {
-  char name[_MAX_PATH];
-  char symname[sNAMEMAX];
+  char name[_MAX_PATH+6];
+  char symname[sNAMEMAX+1];
   char c;
   int i, result;
-  int included=FALSE,track_path=FALSE;
+  const char *marker=NULL;
 
   while (*lptr<=' ' && *lptr!='\0')         /* skip leading whitespace */
     lptr++;
@@ -506,29 +517,20 @@ static void doinclude(int silent)
   if (c!='\0')
     check_empty(lptr+1);        /* verify that the rest of the line is whitespace */
 
-  if (pc_compat) {
-    track_path=strchr(name,'/')!=NULL || strchr(name,'\\')!=NULL
-               || strchr(name,':')!=NULL || strlen(name)>sizeof symname-sizeof "_inc_";
-    if (!track_path) {
-      strcpy(symname,"_inc_");
-      strcat(symname,name);
-      included=find_symbol(&glbtab,symname,fcurrent,-1,NULL)!=NULL;
-    }
+  if (i==0) {
+    error(37);
+    return;
+  }
+  if (pc_compat && i<=sNAMEMAX-(int)(sizeof "_inc_"-1)
+      && strpbrk(name,"/\\:")==NULL) {
+    strcpy(symname,"_inc_");
+    strcat(symname,name);
+    marker=symname;
   }
 
-  if (!included) {
-    /* constant is not present, so this file has not been included yet */
-
-    /* Include files between "..." or without quotes are read from the current
-     * directory, or from a list of "include directories". Include files
-     * between <...> are only read from the list of include directories.
-     */
-    result=find_and_enter_include(name,(c!='>'),TRUE,track_path);
-    if (result && pc_compat && !track_path)
-      add_constant(symname,1,sGLOBAL,0);
-    else if (!result && !silent)
-      error(100,name);          /* cannot read from ... (fatal error) */
-  } /* if */
+  result=find_and_enter_include(name,(c!='>'),TRUE,marker);
+  if (!result && !silent)
+    error(100,name);
 }
 
 /*  readline
@@ -542,7 +544,7 @@ static void doinclude(int silent)
  */
 static void readline(unsigned char *line)
 {
-  int i,num,cont;
+  int num,cont;
   unsigned char *ptr;
 
   if (lptr==term_expr)
@@ -553,37 +555,40 @@ static void readline(unsigned char *line)
     if (inpf==NULL || pc_eofsrc(inpf)) {
       if (cont)
         error(49);        /* invalid line continuation */
-      if (inpf!=NULL && inpf!=inpf_org)
-        pc_closesrc(inpf);
-      i=POPSTK_I();
-      if (i==-1) {        /* All's done; popstk() returns "stack is empty" */
+      if (include_stack==NULL) {
         freading=FALSE;
         *line='\0';
-        /* when there is nothing more to read, the #if/#else stack should
-         * be empty and we should not be in a comment
-         */
-        assert(iflevel>=0);
         if (iflevel>0)
           error(1,"#endif","-end of file-");
         else if (icomment!=0)
           error(1,"*/","-end of file-");
         return;
-      } /* if */
-      fline=i;
-      fcurrent=(short)POPSTK_I();
-      icomment=(short)POPSTK_I();
-      sc_is_utf8=(short)POPSTK_I();
-      iflevel=(short)POPSTK_I();
-      skiplevel=iflevel;        /* this condition held before including the file */
-      assert(!SKIPPING);        /* idem ditto */
-      curlibrary=(constvalue *)POPSTK_P();
-      free(inpfname);           /* return memory allocated for the include file name */
-      inpfname=(char *)POPSTK_P();
-      inpf=(FILE *)POPSTK_P();
-      insert_dbgfile(inpfname);
-      setfiledirect(inpfname);
-      listline=-1;              /* force a #line directive when changing the file */
-    } /* if */
+      } else {
+        include_frame *frame=include_stack;
+        /* Legacy includes may leave a condition open to guard the rest of the file. */
+        if (!pc_compat && inpf!=NULL && iflevel>include_if_base)
+          error(1,"#endif","-end of file-");
+        if (icomment!=0)
+          error(1,"*/","-end of file-");
+        if (inpf!=NULL)
+          pc_closesrc(inpf);
+        iflevel=skiplevel=include_if_base;
+        include_if_base=frame->if_base;
+        fline=frame->line;
+        fcurrent=frame->file_number;
+        icomment=frame->comment;
+        sc_is_utf8=frame->utf8;
+        curlibrary=frame->library;
+        free(inpfname);
+        inpfname=frame->name;
+        inpf=frame->file;
+        include_stack=frame->previous;
+        free(frame);
+        insert_dbgfile(inpfname);
+        setfiledirect(inpfname);
+        listline=-1;
+      }
+    }
 
     if (pc_readsrc(inpf,line,num)==NULL) {
       *line='\0';     /* delete line */
@@ -1212,7 +1217,7 @@ static int command(void)
   case tpELSEIF:
     ret=CMD_IF;
     assert(iflevel>=0);
-    if (iflevel==0) {
+    if (iflevel==include_if_base) {
       error(26);                /* no matching #if */
       errorset(sRESET,0);
     } else {
@@ -1264,7 +1269,7 @@ static int command(void)
     break;
   case tpENDIF:
     ret=CMD_IF;
-    if (iflevel==0){
+    if (iflevel==include_if_base) {
       error(26);        /* no matching "#if" */
       errorset(sRESET,0);
     } else {
@@ -2350,10 +2355,11 @@ static int _lexnewline;
 
 SC_FUNC void lexinit(void)
 {
-  stkidx=0;             /* index for pushstk() and popstk() */
+  include_if_base=0;    /* no parent conditional directives */
   iflevel=0;            /* preprocessor: nesting of "#if" is currently 0 */
   skiplevel=0;          /* preprocessor: not currently skipping */
   icomment=0;           /* currently not in a multiline comment */
+  listline=-1;          /* force a #line directive when writing a new listing */
   _pushed=FALSE;        /* no token pushed back into lex */
   _lexnewline=FALSE;
 }

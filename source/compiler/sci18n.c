@@ -341,8 +341,8 @@ SC_FUNC cell get_utf8_char(const unsigned char *string,const unsigned char **end
          */
         if ((result>=0xd800 && result<=0xdfff) || result==0xfffe || result==0xffff)
           return -1;
+        break;
       } /* if */
-      break;
     } else if (follow==0 && (ch & 0x80)==0x80) {
       /* UTF-8 leader code */
       if ((ch & 0xe0)==0xc0) {
@@ -396,11 +396,12 @@ SC_FUNC int scan_utf8(FILE *fp,const char *filename)
   #if defined NO_UTF8
     return 0;
   #else
-    void *resetpos=pc_getpossrc(fp);
+    fpos_t resetpos;
     int utf8=TRUE;
     int firstchar=TRUE,bom_found=FALSE;
     const unsigned char *ptr;
 
+    pc_getpossrc(fp,&resetpos);
     while (utf8 && pc_readsrc(fp,pline,sLINEMAX)!=NULL) {
       ptr=pline;
       if (firstchar) {
@@ -415,12 +416,12 @@ SC_FUNC int scan_utf8(FILE *fp,const char *filename)
       while (utf8 && *ptr!='\0')
         utf8= (get_utf8_char(ptr,&ptr)>=0);
     } /* while */
-    pc_resetsrc(fp,resetpos);
+    pc_resetsrc(fp,&resetpos);
     if (bom_found) {
-      unsigned char bom[3];
+      unsigned char bom[4];
       if (!utf8)
         error(77,filename);     /* malformed UTF-8 encoding */
-      pc_readsrc(fp,bom,3);
+      pc_readsrc(fp,bom,sizeof bom);
       assert(bom[0]==0xef && bom[1]==0xbb && bom[2]==0xbf);
     } /* if */
     return utf8;

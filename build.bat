@@ -33,8 +33,8 @@ rem CMake generates this header from version.h.in.
 (
   echo #define VERSION_MINOR 11
   echo #define VERSION_MAJOR 3
-  echo #define VERSION_BUILD 0
-  echo #define VERSION_STR "3.11.0"
+  echo #define VERSION_BUILD 4
+  echo #define VERSION_STR "3.11.4"
   echo #define VERSION_INT 779
 ) > build\version.h
 
@@ -55,7 +55,7 @@ cl %COMMON% /Fo:build\pawndisasm\ source\compiler\pawndisasm.c source\amx\amxdbg
 if errorlevel 1 goto build_failed
 
 echo.
-echo Advanced Pawn Compiler 3.11.0 build complete. Pawno files:
+echo Advanced Pawn Compiler 3.11.4 build complete. Pawno files:
 echo   bin\pawncc.exe
 echo   bin\pawnc.dll
 echo   bin\pawndisasm.exe

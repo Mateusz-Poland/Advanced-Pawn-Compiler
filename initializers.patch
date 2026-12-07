@@ -1,0 +1,183 @@
+diff --git a/source/compiler/sc.h b/source/compiler/sc.h
+--- a/source/compiler/sc.h
++++ b/source/compiler/sc.h
+@@ -266,6 +266,8 @@ typedef struct s_symbol {
+ #define uMISSING    0x080
+ #define uFORWARD    0x100
+ #define uNODESTRUCT 0x200
++#define uINITIALIZING 0x400 /* local scalar's initializer is being parsed */
++#define uINITADDRESS  0x800 /* initializer uses the address of the local */
+ /* uRETNONE is not stored in the "usage" field of a symbol. It is
+  * used during parsing a function, to detect a mix of "return;" and
+  * "return value;" in a few special cases.
+@@ -684,6 +686,7 @@ SC_FUNC void startfunc(char *fname);
+ SC_FUNC void endfunc(void);
+ SC_FUNC void alignframe(int numbytes);
+ SC_FUNC void rvalue(value *lval);
++SC_FUNC void zero_local_at(int index,const symbol *sym);
+ SC_FUNC void dereference(void);
+ SC_FUNC void address(symbol *ptr,regid reg);
+ SC_FUNC void store(value *lval);
+@@ -807,6 +810,7 @@ SC_FUNC void stgbuffer_cleanup(void);
+ SC_FUNC void stgmark(char mark);
+ SC_FUNC void stgwrite(const char *st);
+ SC_FUNC void stgout(int index);
++SC_FUNC void stginsert(int index,const char *line);
+ SC_FUNC void stgdel(int index,cell code_index);
+ SC_FUNC int stgget(int *index,cell *code_index);
+ SC_FUNC void stgset(int onoff);
+diff --git a/source/compiler/sc1.c b/source/compiler/sc1.c
+--- a/source/compiler/sc1.c
++++ b/source/compiler/sc1.c
+@@ -2468,10 +2468,12 @@ static int declloc(int fstatic)
+         int ctag = tag;         /* set to "tag" by default */
+         int explicit_init=FALSE;/* is the variable explicitly initialized? */
+         if (matchtoken('=')) {
+-          sym->usage &= ~uDEFINE;   /* temporarily mark the variable as undefined to prevent
+-                                     * possible self-assignment through its initialization expression */
++          int init_start=stgidx;
++          sym->usage|=uINITIALIZING;
+           doexpr(FALSE,FALSE,FALSE,FALSE,&ctag,NULL,TRUE);
+-          sym->usage |= uDEFINE;
++          if ((sym->usage & uINITADDRESS)!=0)
++            zero_local_at(init_start,sym);
++          sym->usage &= ~(uINITIALIZING | uINITADDRESS);
+           explicit_init=TRUE;
+         } else {
+           ldconst(0,sPRI);      /* uninitialized variable, set to zero */
+@@ -6312,6 +6314,10 @@ fetchtok:
+       error(17,str);    /* undefined symbol */
+       return FALSE;
+     } /* if */
++    if ((sym->usage & uINITIALIZING)!=0) {
++      error(95,str);
++      return FALSE;
++    } /* if */
+     if (sym->ident==iLABEL) {
+       sym->usage|=uREAD;
+       if (negate)
+diff --git a/source/compiler/sc3.c b/source/compiler/sc3.c
+--- a/source/compiler/sc3.c
++++ b/source/compiler/sc3.c
+@@ -905,6 +905,8 @@ static int hier14(value *lval1)
+   /* operand on left side of assignment must be lvalue */
+   if (!lvalue)
+     return error(22);                   /* must be lvalue */
++  if (lval1->sym!=NULL && (lval1->sym->usage & uINITIALIZING)!=0)
++    return error(96,lval1->sym->name);
+   /* may not change "constant" parameters */
+   assert(lval1->sym!=NULL);
+   if ((lval1->sym->usage & uCONST)!=0)
+diff --git a/source/compiler/sc4.c b/source/compiler/sc4.c
+--- a/source/compiler/sc4.c
++++ b/source/compiler/sc4.c
+@@ -401,6 +401,8 @@ SC_FUNC void rvalue(value *lval)
+   symbol *sym;
+ 
+   sym=lval->sym;
++  if (sym!=NULL && (sym->usage & uINITIALIZING)!=0)
++    error(95,sym->name);
+   if (lval->ident==iARRAYCELL) {
+     /* indirect fetch, address already in PRI */
+     stgwrite("\tload.i\n");
+@@ -451,6 +453,8 @@ SC_FUNC void address(symbol *sym,regid reg)
+ {
+   assert(sym!=NULL);
+   assert(reg==sPRI || reg==sALT);
++  if ((sym->usage & uINITIALIZING)!=0)
++    sym->usage|=uINITADDRESS;
+   /* the symbol can be a local array, a global array, or an array
+    * that is passed by reference.
+    */
+@@ -487,6 +491,16 @@ SC_FUNC void address(symbol *sym,regid reg)
+   code_idx+=opcodes(1)+opargs(1);
+ }
+ 
++/* Clear a local before its initializer can expose its address. */
++SC_FUNC void zero_local_at(int index,const symbol *sym)
++{
++  char line[32];
++  assert(sym->ident==iVARIABLE && sym->vclass==sLOCAL);
++  snprintf(line,sizeof line,"\tzero.s %s\n",itoh(sym->addr));
++  stginsert(index,line);
++  code_idx+=opcodes(1)+opargs(1);
++}
++
+ /*  store
+  *
+  *  Saves the contents of "primary" into a memory cell, either directly
+diff --git a/source/compiler/sc5.c b/source/compiler/sc5.c
+--- a/source/compiler/sc5.c
++++ b/source/compiler/sc5.c
+@@ -132,7 +132,9 @@ static char *errmsg[] = {
+ /*091*/  "ambiguous constant; tag override is required (symbol \"%s\")\n",
+ /*092*/  "functions may not return arrays of unknown size (symbol \"%s\")\n",
+ /*093*/  "pragma argument exceeds %d characters\n",
+-/*094*/  "\"__addressof\" operator is invalid in preprocessor expressions\n"
++/*094*/  "\"__addressof\" operator is invalid in preprocessor expressions\n",
++/*095*/  "cannot read the value of \"%s\" in its own initializer\n",
++/*096*/  "cannot assign to \"%s\" in its own initializer\n"
+ };
+ 
+ static char *fatalmsg[] = {
+diff --git a/source/compiler/sc7.c b/source/compiler/sc7.c
+--- a/source/compiler/sc7.c
++++ b/source/compiler/sc7.c
+@@ -1396,6 +1396,21 @@ SC_FUNC void stgwrite(const char *st)
+   PC_PROFILE_END(generate,st_len);
+ }
+ 
++/* Insert a complete instruction before staged code that depends on it. */
++SC_FUNC void stginsert(int index,const char *line)
++{
++  int length=(int)strlen(line)+1;
++  assert(staging && index>=0 && index<=stgidx);
++  assert(length>1 && line[length-2]=='\n');
++  CHECK_STGBUFFER(stgidx+length);
++  memmove(stgbuf+index+length,stgbuf+index,stgidx-index);
++  memcpy(stgbuf+index,line,length);
++  stgidx+=length;
++  stglen+=length-1;
++  if (emit_stgbuf_idx>=index)
++    emit_stgbuf_idx+=length;
++}
++
+ /*  stgout
+  *
+  *  Writes the staging buffer to the output file via stgstring() (for
+diff --git a/source/compiler/tests/apc-regressions.ps1 b/source/compiler/tests/apc-regressions.ps1
+--- a/source/compiler/tests/apc-regressions.ps1
++++ b/source/compiler/tests/apc-regressions.ps1
+@@ -162,7 +162,7 @@ main() { return 0; }
+ new invalid[][2];
+ main() { return invalid[0][0]; }
+ "@)
+-[void](Invoke-PawnCase -Name 'upstream-local-self-init' -ExpectedError 'error 017' -Source 'main() { new self = self; return self; }')
++[void](Invoke-PawnCase -Name 'upstream-local-self-init' -ExpectedError 'error 095' -Source 'main() { new self = self; return self; }')
+ [void](Invoke-PawnCase -Name 'upstream-skipped-directive' -Source @"
+ #if 0
+ #unknown_directive "literal"
+@@ -332,4 +332,23 @@ for ($i = 0; $i -lt $count; $i++) {
+     }
+ }
+ 
++$initializerReferences = @'
++native receive(&first, second);
++stock update(&value) {
++    value = 4;
++    return value;
++}
++main() {
++    new result = receive(.first = (result), .second = update(result));
++    new pointer = __addressof(pointer);
++    return result + pointer;
++}
++'@
++[void](Invoke-PawnCase -Name 'initializer-references-strict' -Source $initializerReferences -Flags @('-O2','-Z-'))
++[void](Invoke-PawnCase -Name 'initializer-references-compat' -Source $initializerReferences -Flags @('-O2','-Z+'))
++[void](Invoke-PawnCase -Name 'initializer-read' -Source 'main() { new n = n + 1; return n; }' -ExpectedError 'error 095:')
++[void](Invoke-PawnCase -Name 'initializer-argument-by-value' -Source 'native check(n); main() { new n = check(n); return n; }' -ExpectedError 'error 095:')
++[void](Invoke-PawnCase -Name 'initializer-assignment' -Source 'main() { new n = (n = 3); return n; }' -ExpectedError 'error 096:')
++[void](Invoke-PawnCase -Name 'initializer-unknown-symbol' -Source 'main() { new n = missing; return n; }' -ExpectedError 'error 017:')
++
+ Write-Output "APC regressions passed. Fixtures and AMX files are in $($scratch.FullName)"

@@ -132,7 +132,9 @@ static char *errmsg[] = {
 /*091*/  "ambiguous constant; tag override is required (symbol \"%s\")\n",
 /*092*/  "functions may not return arrays of unknown size (symbol \"%s\")\n",
 /*093*/  "pragma argument exceeds %d characters\n",
-/*094*/  "\"__addressof\" operator is invalid in preprocessor expressions\n"
+/*094*/  "\"__addressof\" operator is invalid in preprocessor expressions\n",
+/*095*/  "cannot read the value of \"%s\" in its own initializer\n",
+/*096*/  "cannot assign to \"%s\" in its own initializer\n"
 };
 
 static char *fatalmsg[] = {

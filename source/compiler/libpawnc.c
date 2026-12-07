@@ -233,13 +233,12 @@ void pc_closesrc(void *handle)
 }
 
 /* pc_resetsrc()
- * "position" may only hold a pointer that was previously obtained from
- * pc_getpossrc()
+ * "position" points to a position saved by pc_getpossrc().
  */
-void pc_resetsrc(void *handle,void *position)
+void pc_resetsrc(void *handle,fpos_t *position)
 {
   assert(handle!=NULL);
-  fsetpos((FILE*)handle,(fpos_t *)position);
+  fsetpos((FILE*)handle,position);
 }
 
 /* pc_readsrc()
@@ -264,12 +263,9 @@ int pc_writesrc(void *handle,unsigned char *source)
   return fputs((char*)source,(FILE*)handle) >= 0;
 }
 
-void *pc_getpossrc(void *handle)
+void pc_getpossrc(void *handle,fpos_t *position)
 {
-  static fpos_t lastpos;  /* may need to have a LIFO stack of such positions */
-
-  fgetpos((FILE*)handle,&lastpos);
-  return &lastpos;
+  fgetpos((FILE*)handle,position);
 }
 
 int pc_eofsrc(void *handle)

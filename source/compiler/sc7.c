@@ -1396,6 +1396,21 @@ SC_FUNC void stgwrite(const char *st)
   PC_PROFILE_END(generate,st_len);
 }
 
+/* Insert a complete instruction before staged code that depends on it. */
+SC_FUNC void stginsert(int index,const char *line)
+{
+  int length=(int)strlen(line)+1;
+  assert(staging && index>=0 && index<=stgidx);
+  assert(length>1 && line[length-2]=='\n');
+  CHECK_STGBUFFER(stgidx+length);
+  memmove(stgbuf+index+length,stgbuf+index,stgidx-index);
+  memcpy(stgbuf+index,line,length);
+  stgidx+=length;
+  stglen+=length-1;
+  if (emit_stgbuf_idx>=index)
+    emit_stgbuf_idx+=length;
+}
+
 /*  stgout
  *
  *  Writes the staging buffer to the output file via stgstring() (for
@@ -1608,7 +1623,7 @@ static int matchsequence(char *start,char *end,char *pattern,
     case '%':   /* new "symbol" */
       pattern++;
       assert(isdigit(*pattern));
-      var=atoi(pattern) - 1;
+      var=*pattern-'1';
       assert(var>=0 && var<MAX_OPT_VARS);
       assert(*start=='-' || alphanum(*start));
       for (i=0; start<end && (*start=='-' || *start=='+' || alphanum(*start)); i++,start++) {
@@ -1627,7 +1642,7 @@ static int matchsequence(char *start,char *end,char *pattern,
       value=-strtol(pattern+1,&pattern,16);
       ptr=itoh((ucell)value);
       while (*ptr!='\0') {
-        if (tolower(*start) != tolower(*ptr))
+        if (*start!=*ptr && tolower((unsigned char)*start)!=tolower((unsigned char)*ptr))
           return FALSE;
         start++;
         ptr++;
@@ -1655,7 +1670,7 @@ static int matchsequence(char *start,char *end,char *pattern,
           start++;              /* skip leading white space of next instruction */
       break;
     default:
-      if (tolower(*start) != tolower(*pattern))
+      if (*start!=*pattern && tolower((unsigned char)*start)!=tolower((unsigned char)*pattern))
         return FALSE;
       start++;
     } /* switch */
@@ -1666,7 +1681,8 @@ static int matchsequence(char *start,char *end,char *pattern,
   return TRUE;
 }
 
-static char *replacesequence(char *pattern,char symbols[MAX_OPT_VARS][MAX_ALIAS+1],int *repl_length)
+static char *replacesequence(char *pattern,char symbols[MAX_OPT_VARS][MAX_ALIAS+1],
+                             char *scratch,size_t capacity,int *repl_length)
 {
   char *lptr;
   int var;
@@ -1685,7 +1701,7 @@ static char *replacesequence(char *pattern,char symbols[MAX_OPT_VARS][MAX_ALIAS+
     case '%':
       lptr++;           /* skip '%' */
       assert(isdigit(*lptr));
-      var=atoi(lptr) - 1;
+      var=*lptr-'1';
       assert(var>=0 && var<MAX_OPT_VARS);
       assert(symbols[var][0]!='\0');    /* variable should be defined */
       *repl_length+=strlen(symbols[var]);
@@ -1699,8 +1715,9 @@ static char *replacesequence(char *pattern,char symbols[MAX_OPT_VARS][MAX_ALIAS+
     lptr++;
   } /* while */
 
-  /* allocate a buffer to replace the sequence in */
-  if ((buffer=(char*)malloc(*repl_length))==NULL) {
+  /* Common replacements fit in the caller's scratch buffer. */
+  buffer=(size_t)*repl_length<=capacity ? scratch : (char*)malloc(*repl_length);
+  if (buffer==NULL) {
     error(103);
     return NULL;
   } /* if */
@@ -1711,16 +1728,17 @@ static char *replacesequence(char *pattern,char symbols[MAX_OPT_VARS][MAX_ALIAS+
   while (*pattern) {
     assert((int)(lptr-buffer)<*repl_length);
     switch (*pattern) {
-    case '%':
-      /* write out the symbol */
+    case '%': {
+      size_t length;
       pattern++;
-      assert(isdigit(*pattern));
-      var=atoi(pattern) - 1;
+      var=*pattern-'1';
       assert(var>=0 && var<MAX_OPT_VARS);
-      assert(symbols[var][0]!='\0');    /* variable should be defined */
-      strcpy(lptr,symbols[var]);
-      lptr+=strlen(symbols[var]);
+      assert(symbols[var][0]!='\0');
+      length=strlen(symbols[var]);
+      memcpy(lptr,symbols[var],length);
+      lptr+=length;
       break;
+    }
     case '!':
       /* finish the line, optionally start the next line with an indent */
       *lptr++='\n';
@@ -1777,8 +1795,13 @@ static int optidx_ready=0;
 static unsigned optidx_hash(const char *tok,int len)
 {
   unsigned h=5381;
-  while (len-->0)
-    h=h*33u+(unsigned)tolower((unsigned char)*tok++);
+  while (len-->0) {
+    unsigned char ch=(unsigned char)*tok++;
+    /* Candidate keys are instruction names and optimizer markers in ASCII. */
+    if (ch>='A' && ch<='Z')
+      ch=(unsigned char)(ch+('a'-'A'));
+    h=h*33u+ch;
+  }
   return h & (OPTIDX_BUCKETS-1);
 }
 
@@ -1865,6 +1888,7 @@ static const short *optidx_candidates(const char *line,const char *end)
 static void stgopt(char *start,char *end,int (*outputfunc)(char *str))
 {
   char symbols[MAX_OPT_VARS][MAX_ALIAS+1];
+  char replacement[512];
   int seq,match_length,repl_length;
   int matches,limit,ci;
   const short *cand;
@@ -1889,7 +1913,8 @@ static void stgopt(char *start,char *end,int (*outputfunc)(char *str))
           PC_PROFILE_INCREMENT(checks);
           seq=cand[ci];
           if (matchsequence(start,end,sequences[seq].find,symbols,&match_length)) {
-            char *replace=replacesequence(sequences[seq].replace,symbols,&repl_length);
+            char *replace=replacesequence(sequences[seq].replace,symbols,
+                                          replacement,sizeof replacement,&repl_length);
             /* If the replacement is bigger than the original section, we may need
              * to "grow" the staging buffer. This is quite complex, due to the
              * re-ordering of expressions that can also happen in the staging
@@ -1902,7 +1927,7 @@ static void stgopt(char *start,char *end,int (*outputfunc)(char *str))
             if (match_length>=repl_length) {
               strreplace(start,replace,match_length,repl_length,(int)(end-start));
               end-=match_length-repl_length;
-              free(replace);
+
               code_idx-=sequences[seq].savesize;
               matches++;
               cand=optidx_candidates(start,end);  /* restart search for matches */
@@ -1912,6 +1937,8 @@ static void stgopt(char *start,char *end,int (*outputfunc)(char *str))
               assert(0);
               ci++;
             } /* if */
+            if (replace!=replacement)
+              free(replace);
           } else {
             ci++;
           } /* if */

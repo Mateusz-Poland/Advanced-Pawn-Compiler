@@ -97,11 +97,6 @@ void pc_profile_record(enum pc_profile_stage stage,double start,uint64_t items);
 #define PREPROC_TERM  '\x7f'  /* termination character for preprocessor expressions (the "DEL" code) */
 #define sDEF_PREFIX   "default.inc" /* default prefix filename */
 
-typedef union {
-  void *pv;                 /* e.g. a name */
-  int i;
-} stkitem;                  /* type of items stored on the compiler stack */
-
 typedef struct s_arginfo {  /* function argument info */
   char name[sNAMEMAX+1];
   char ident;           /* iVARIABLE, iREFERENCE, iREFARRAY or iVARARGS */
@@ -266,6 +261,8 @@ typedef struct s_symbol {
 #define uMISSING    0x080
 #define uFORWARD    0x100
 #define uNODESTRUCT 0x200
+#define uINITIALIZING 0x400 /* local scalar's initializer is being parsed */
+#define uINITADDRESS  0x800 /* initializer uses the address of the local */
 /* uRETNONE is not stored in the "usage" field of a symbol. It is
  * used during parsing a function, to detect a mix of "return;" and
  * "return value;" in a few special cases.
@@ -561,10 +558,10 @@ void *pc_opensrc(char *filename); /* reading only */
 void *pc_createsrc(char *filename);
 void *pc_createtmpsrc(char **filename);
 void pc_closesrc(void *handle);   /* never delete */
-void pc_resetsrc(void *handle,void *position);  /* reset to a position marked earlier */
+void pc_resetsrc(void *handle,fpos_t *position);  /* reset to a position marked earlier */
 char *pc_readsrc(void *handle,unsigned char *target,int maxchars);
 int pc_writesrc(void *handle,unsigned char *source);
-void *pc_getpossrc(void *handle); /* mark the current position */
+void pc_getpossrc(void *handle,fpos_t *position); /* mark the current position */
 int  pc_eofsrc(void *handle);
 
 /* output to intermediate (.ASM) file */
@@ -619,13 +616,7 @@ SC_FUNC void sc_attachdocumentation(symbol *sym);
 SC_FUNC void emit_parse_line(void);
 
 /* function prototypes in SC2.C */
-#define PUSHSTK_P(v)  { stkitem s_; s_.pv=(v); pushstk(s_); }
-#define PUSHSTK_I(v)  { stkitem s_; s_.i=(v); pushstk(s_); }
-#define POPSTK_P()    (popstk().pv)
-#define POPSTK_I()    (popstk().i)
-SC_FUNC void pushstk(stkitem val);
-SC_FUNC stkitem popstk(void);
-SC_FUNC void clearstk(void);
+SC_FUNC void clear_include_stack(void);
 SC_FUNC int plungequalifiedfile(char *name);  /* explicit path included */
 SC_FUNC void clear_include_guards(void);
 SC_FUNC void clear_include_cache(void);
@@ -684,6 +675,7 @@ SC_FUNC void startfunc(char *fname);
 SC_FUNC void endfunc(void);
 SC_FUNC void alignframe(int numbytes);
 SC_FUNC void rvalue(value *lval);
+SC_FUNC void zero_local_at(int index,const symbol *sym);
 SC_FUNC void dereference(void);
 SC_FUNC void address(symbol *ptr,regid reg);
 SC_FUNC void store(value *lval);
@@ -807,6 +799,7 @@ SC_FUNC void stgbuffer_cleanup(void);
 SC_FUNC void stgmark(char mark);
 SC_FUNC void stgwrite(const char *st);
 SC_FUNC void stgout(int index);
+SC_FUNC void stginsert(int index,const char *line);
 SC_FUNC void stgdel(int index,cell code_index);
 SC_FUNC int stgget(int *index,cell *code_index);
 SC_FUNC void stgset(int onoff);

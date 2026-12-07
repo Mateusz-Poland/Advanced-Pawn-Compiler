@@ -1,0 +1,1 @@
+APC regressions passed. Fixtures and AMX files are in the local regression output directory

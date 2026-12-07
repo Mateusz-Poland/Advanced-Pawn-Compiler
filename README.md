@@ -112,7 +112,7 @@ The historical screenshot in `benchmarks/historical-benchmark.png` is included a
 
 ## Versioning
 
-The project uses `MAJOR.MINOR.PATCH` release labels. The `3.11.0` source line is currently a development snapshot. The Pawn `__Pawn` numeric version follows the upstream compiler's encoded major/minor convention; it is not the full semantic version string.
+The project uses `MAJOR.MINOR.PATCH` release labels. The current release is `3.11.4`. The Pawn `__Pawn` numeric version follows the upstream compiler's encoded major/minor convention; it is not the full semantic version string.
 
 ## License and attribution
 

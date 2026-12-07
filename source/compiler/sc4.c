@@ -401,6 +401,8 @@ SC_FUNC void rvalue(value *lval)
   symbol *sym;
 
   sym=lval->sym;
+  if (sym!=NULL && (sym->usage & uINITIALIZING)!=0)
+    error(95,sym->name);
   if (lval->ident==iARRAYCELL) {
     /* indirect fetch, address already in PRI */
     stgwrite("\tload.i\n");
@@ -451,6 +453,8 @@ SC_FUNC void address(symbol *sym,regid reg)
 {
   assert(sym!=NULL);
   assert(reg==sPRI || reg==sALT);
+  if ((sym->usage & uINITIALIZING)!=0)
+    sym->usage|=uINITADDRESS;
   /* the symbol can be a local array, a global array, or an array
    * that is passed by reference.
    */
@@ -484,6 +488,16 @@ SC_FUNC void address(symbol *sym,regid reg)
   } /* if */
   outval(sym->addr,TRUE);
   markusage(sym,uREAD);
+  code_idx+=opcodes(1)+opargs(1);
+}
+
+/* Clear a local before its initializer can expose its address. */
+SC_FUNC void zero_local_at(int index,const symbol *sym)
+{
+  char line[32];
+  assert(sym->ident==iVARIABLE && sym->vclass==sLOCAL);
+  snprintf(line,sizeof line,"\tzero.s %s\n",itoh(sym->addr));
+  stginsert(index,line);
   code_idx+=opcodes(1)+opargs(1);
 }
 
